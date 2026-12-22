@@ -118,6 +118,7 @@ final class WatchLink: NSObject, ObservableObject {
         peripheral = nil; rx = nil; tx = nil
         keys = nil; authed = false; battery = nil
         uploadActive = false; installQueued = false; installAwaitingList = false
+        faceUploading = false; faceBytes = nil; faceTimeoutWork?.cancel()
         installTimeoutWork?.cancel()
         buffer = []; writeQueue = []; sentFrames = [:]; seq = 0; phoneNonce = Data()
         status = "Belum tersambung"
@@ -214,6 +215,56 @@ final class WatchLink: NSObject, ObservableObject {
         sendCommand(MiAuth.rpkListCommand(), encrypted: true)
         armInstallTimeout(8) { [weak self] in
             self?.note("Timeout 8 dtk: daftar aplikasi (20/0) tidak dibalas jam.")
+        }
+    }
+
+    // MARK: - Watchface peta full-screen (0.4.0, kanal type 4)
+
+    private var faceStep = 0
+    private var faceBytes: Data?
+    private var faceInstallStart: Date?
+    private var faceUploading = false
+    private var faceTimeoutWork: DispatchWorkItem?
+
+    /// Tombol 8: bangun watchface peta contoh di iPhone, minta pasang
+    /// (4/4), upload type 16 sesudah jam menerima, lalu aktifkan (4/1).
+    func installWatchface() { beginWatchfaceInstall(step: 0) }
+
+    /// Tombol 9: pasang ulang ID yang sama dengan gambar posisi bergerak;
+    /// log mencatat waktu total buat menilai update berkala.
+    func updateWatchface() {
+        faceStep += 1
+        beginWatchfaceInstall(step: faceStep)
+    }
+
+    private func beginWatchfaceInstall(step: Int) {
+        guard authed else { note("Belum auth. Sambungkan dulu (tombol 2)."); return }
+        guard !uploadActive, !faceUploading else {
+            note("Upload lain masih jalan — tunggu selesai dulu, lalu tekan lagi.")
+            return
+        }
+        let bytes = Watchface.build(step: step)
+        faceBytes = bytes
+        faceInstallStart = Date()
+        note("Watchface peta langkah \(step) dibangun di iPhone: \(bytes.count) byte. Minta pasang ke jam (4/4, id \(Watchface.faceID))…")
+        sendCommand(MiAuth.watchfaceInstallCommand(id: Watchface.faceID, size: bytes.count),
+                    encrypted: true)
+        faceTimeoutWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.note("Timeout 15 dtk: jam tidak membalas minta pasang watchface (4/4). Kirim log ini ke Kijang.")
+        }
+        faceTimeoutWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
+    }
+
+    private func finishWatchfaceUpload() {
+        faceUploading = false
+        let elapsed = faceInstallStart.map { Date().timeIntervalSince($0) } ?? 0
+        note(String(format: "Upload watchface terkirim semua. Total sejak minta pasang: %.1f dtk. Mengaktifkan watchface (4/1)…", elapsed))
+        sendCommand(MiAuth.watchfaceSetCommand(id: Watchface.faceID), encrypted: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.authed else { return }
+            self.sendCommand(MiAuth.watchfaceListCommand(), encrypted: true)
         }
     }
 
@@ -344,6 +395,10 @@ final class WatchLink: NSObject, ObservableObject {
         guard let p = peripheral, let tx else { return }
         while !writeQueue.isEmpty, p.canSendWriteWithoutResponse {
             p.writeValue(writeQueue.removeFirst(), for: tx, type: .withoutResponse)
+        }
+        if writeQueue.isEmpty, uploadActive, pendingUpload == nil, faceUploading {
+            uploadActive = false
+            finishWatchfaceUpload()
         }
         if writeQueue.isEmpty, uploadActive, pendingUpload == nil {
             // Semua potongan upload sudah terkirim; beri jam jeda memproses,
@@ -533,6 +588,40 @@ final class WatchLink: NSObject, ObservableObject {
                 note("Upload terkirim \(chunks.count) potongan. Menunggu jam selesai…")
                 pendingUpload = nil
             }
+
+        case (4, 0):
+            let faces = command.message(6)?.message(1)?.blobList[1] ?? []
+            var lines: [String] = []
+            for raw in faces {
+                guard let info = PBMessage(raw) else { continue }
+                let id = info.blobs[1].flatMap { String(data: $0, encoding: .utf8) } ?? "?"
+                let name = info.blobs[2].flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                let active = (info.varints[3] ?? 0) != 0
+                lines.append("\(id) \(name)\(active ? " [AKTIF]" : "")")
+            }
+            note("← daftar watchface jam (\(lines.count)): \(lines.joined(separator: "; "))")
+
+        case (4, 1):
+            let ack = command.message(6)?.varints[4]
+            let elapsed = faceInstallStart.map { Date().timeIntervalSince($0) } ?? 0
+            note(String(format: "← watchface diaktifkan (4/1%@). Total pasang+aktif: %.1f dtk. Cek layar jam — harusnya peta full-screen.", ack.map { ", ack \($0)" } ?? "", elapsed))
+
+        case (4, 4):
+            faceTimeoutWork?.cancel()
+            let status = command.message(6)?.varints[5] ?? 99
+            if status == 0 || status == 2 {
+                note("← jam menerima pemasangan watchface (4/4 status \(status)\(status == 2 ? " = sudah ada, ditimpa" : "")), mengupload type 16…")
+                if let bytes = faceBytes {
+                    faceUploading = true
+                    startUpload(type: 16, bytes: bytes)
+                }
+            } else {
+                note("← pemasangan watchface DITOLAK jam, status \(status) (4/4). Kirim log ini ke Kijang.")
+            }
+
+        case (4, _):
+            let wf = command.message(6)
+            note("← balasan watchface (4/\(subtype), field \(wf?.fieldNumbers.map(String.init).joined(separator: ",") ?? "-"))")
 
         default:
             note("← perintah \(type)/\(subtype) dari jam")

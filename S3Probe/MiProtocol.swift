@@ -689,5 +689,35 @@ extension MiAuth {
         guard command.varints[1] == 2, command.varints[2] == 17, let system = command.message(4) else { return nil }
         return (system.varints[5] ?? 0) == 0
     }
-}
 
+    // MARK: - Watchface — Command type 4, watchface field 6 in Command.
+    // Gadgetbridge XiaomiWatchfaceService: list 4/0, set 4/1, delete 4/2,
+    // install 4/4. Install: watchfaceInstallStart(6){id 1, size 2}, jam
+    // membalas installStatus(5) (0 = terima, 2 = sudah terpasang), lalu
+    // data-upload type 16, selesai -> set 4/1 watchfaceId(2).
+
+    private static func watchfaceCommand(subtype: UInt64, _ fill: (inout PBWriter) -> Void) -> Data {
+        var wf = PBWriter()
+        fill(&wf)
+        var command = PBWriter()
+        command.varint(1, 4)
+        command.varint(2, subtype)
+        command.message(6, wf)
+        return command.data
+    }
+
+    static func watchfaceListCommand() -> Data { plainCommand(type: 4, subtype: 0) }
+
+    static func watchfaceInstallCommand(id: String, size: Int) -> Data {
+        watchfaceCommand(subtype: 4) { wf in
+            var start = PBWriter()
+            start.string(1, id)
+            start.varint(2, UInt64(size))
+            wf.message(6, start)
+        }
+    }
+
+    static func watchfaceSetCommand(id: String) -> Data {
+        watchfaceCommand(subtype: 1) { wf in wf.string(2, id) }
+    }
+}
