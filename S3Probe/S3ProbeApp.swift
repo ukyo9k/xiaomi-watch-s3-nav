@@ -2,12 +2,12 @@ import SwiftUI
 
 @main
 struct S3ProbeApp: App {
-    @StateObject private var probe = ProbeManager()
+    @StateObject private var link = WatchLink()
 
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .environmentObject(probe)
+                .environmentObject(link)
         }
     }
 }

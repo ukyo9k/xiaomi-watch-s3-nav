@@ -1,84 +1,63 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @EnvironmentObject var probe: ProbeManager
+    @EnvironmentObject var link: WatchLink
+    @State private var pickingFolder = false
 
     var body: some View {
         NavigationView {
             List {
                 Section {
-                    Text(probe.bluetoothState)
+                    Text(link.status).font(.headline)
+                    if let battery = link.battery {
+                        Text("Baterai jam: \(battery)%").font(.subheadline)
+                    }
+                    Text(link.keyReady ? "Auth key: tersimpan di Keychain" : "Auth key: belum ada")
                         .font(.subheadline)
-                    Text(probe.verdict)
-                        .font(.headline)
+                        .foregroundColor(.secondary)
                 } header: {
-                    Text("Putusan Tahap 0")
+                    Text("Tahap 1 — Auth + Notifikasi Belokan")
                 }
 
                 Section {
-                    Button("1. Cek jam terhubung (FE95)") { probe.checkConnected() }
-                    Button(probe.scanning ? "2. Scan berjalan…" : "2. Scan BLE 15 detik") { probe.scan() }
-                        .disabled(probe.scanning)
-                    if probe.connectedName != nil {
-                        Button("Putuskan sambungan", role: .destructive) { probe.disconnect() }
+                    Button("1. Pilih folder Mi Fitness (baca auth key)") { pickingFolder = true }
+                    Button("2. Sambung + Auth ke Watch S3") { link.connectAndAuth() }
+                        .disabled(!link.keyReady)
+                    Button("3. Kirim notifikasi belokan contoh") { link.sendTurnNotification() }
+                        .disabled(!link.authed)
+                    Button("Cek baterai jam") { link.requestBattery() }
+                        .disabled(!link.authed)
+                    if link.authed {
+                        Button("Putuskan sambungan", role: .destructive) { link.disconnect() }
+                    }
+                    if link.keyReady {
+                        Button("Hapus auth key dari Keychain", role: .destructive) { link.forgetKeys() }
                     }
                 } footer: {
-                    Text("Pastikan Watch S3 terhubung di Bluetooth iPhone. Kalau tombol 1 gagal menyambung, tutup Mi Fitness sebentar lalu ulangi — satu sesi saja yang bisa memegang kanal jam.")
-                }
-
-                if !probe.found.isEmpty {
-                    Section("Perangkat terlihat — ketuk jam kamu") {
-                        ForEach(probe.found) { item in
-                            Button {
-                                probe.connect(to: item)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name)
-                                        .foregroundColor(.primary)
-                                    Text(detail(item))
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !probe.services.isEmpty {
-                    Section("Layanan di jam") {
-                        ForEach(probe.services.keys.sorted(), id: \.self) { service in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(service).font(.subheadline).bold()
-                                ForEach(probe.services[service] ?? [], id: \.self) { line in
-                                    Text(line).font(.caption.monospaced())
-                                }
-                            }
-                        }
-                    }
+                    Text("Auth key dibaca di iPhone ini dari folder Mi Fitness (Files > Di iPhone Saya > Mi Fitness), disimpan di Keychain, tidak pernah dikirim ke mana pun dan tidak ditampilkan. Jangan unpair/factory reset jam. Kalau sambung macet, tutup Mi Fitness sebentar — satu sesi saja yang bisa memegang kanal jam.")
                 }
 
                 Section {
-                    ShareLink(item: probe.exportLog) {
+                    ShareLink(item: link.logText) {
                         Label("Bagikan log ke Kijang", systemImage: "square.and.arrow.up")
                     }
-                    ForEach(Array(probe.log.enumerated()), id: \.offset) { _, line in
+                    ForEach(Array(link.log.enumerated()), id: \.offset) { _, line in
                         Text(line).font(.caption.monospaced())
                     }
                 } header: {
                     Text("Log")
-                } footer: {
-                    Text("Aplikasi ini hanya membaca daftar layanan Bluetooth. Tidak membaca auth key, tidak mengirim perintah, tidak mengubah apa pun di jam, dan tidak mengirim data ke internet.")
                 }
             }
-            .navigationTitle("S3 Probe")
+            .navigationTitle("S3 Navi Tahap 1")
+            .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
+                switch result {
+                case .success(let url):
+                    link.importKeys(from: url)
+                case .failure(let error):
+                    link.note("Pemilih folder gagal: \(error.localizedDescription)")
+                }
+            }
         }
-    }
-
-    private func detail(_ item: ProbeManager.Found) -> String {
-        var parts: [String] = []
-        if item.connectedViaSystem { parts.append("terhubung via iOS") }
-        if let rssi = item.rssi { parts.append("RSSI \(rssi)") }
-        if !item.advertised.isEmpty { parts.append(item.advertised.joined(separator: ", ")) }
-        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
     }
 }

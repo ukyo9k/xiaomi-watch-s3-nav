@@ -6,21 +6,23 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
 targets:
   S3Probe:
     type: application
     platform: iOS
     sources:
       - path: S3Probe
+    dependencies:
+      - sdk: libsqlite3.tbd
     info:
       path: S3Probe/Info.plist
       properties:
-        CFBundleDisplayName: S3 Probe
+        CFBundleDisplayName: S3 Navi
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        NSBluetoothAlwaysUsageDescription: S3 Probe memeriksa layanan Bluetooth Xiaomi Watch S3 milikmu untuk melihat apakah kanal BLE FE95 tersedia. Tidak ada data yang dikirim ke mana pun.
+        NSBluetoothAlwaysUsageDescription: S3 Navi menyambung ke Xiaomi Watch S3 milikmu lewat Bluetooth untuk autentikasi dan mengirim petunjuk belokan. Auth key hanya disimpan di Keychain iPhone ini.
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
