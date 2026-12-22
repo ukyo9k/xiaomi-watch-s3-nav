@@ -12,6 +12,7 @@ final class WatchLink: NSObject, ObservableObject {
     @Published var keyReady = false
     @Published var authed = false
     @Published var battery: Int?
+    @Published var companionVariant: MiAuth.CompanionVariant = .ios
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
@@ -216,6 +217,43 @@ final class WatchLink: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Diagnostik 0.3.2 kanal rpk
+
+    private var diagRunning = false
+
+    /// Tombol 7: rangkaian uji berurutan dengan jeda — kontrol yang diketahui
+    /// dibalas (baterai 2/1, info perangkat 2/2, daftar watchface 4/0,
+    /// item tampilan 2/29), lalu varian 20/0 (polos, field rpk kosong,
+    /// rpkList kosong), ditutup kontrol baterai lagi. Semua hex tercatat.
+    func runRpkDiagnostics() {
+        guard authed else { note("Belum auth. Sambungkan dulu (tombol 2)."); return }
+        diagRunning = true
+        note("=== Diagnostik kanal rpk mulai (varian auth: \(companionVariant.rawValue)) ===")
+        let steps: [(String, Data)] = [
+            ("kontrol baterai 2/1", MiAuth.batteryCommand()),
+            ("kontrol info perangkat 2/2", MiAuth.plainCommand(type: 2, subtype: 2)),
+            ("kontrol daftar watchface 4/0", MiAuth.plainCommand(type: 4, subtype: 0)),
+            ("kontrol item tampilan 2/29", MiAuth.plainCommand(type: 2, subtype: 29)),
+            ("uji 20/0 polos", MiAuth.rpkListCommand()),
+            ("uji 20/0 field rpk kosong", MiAuth.rpkListCommandEmptyField()),
+            ("uji 20/0 rpkList kosong", MiAuth.rpkListCommandEmptyList()),
+            ("kontrol baterai 2/1 penutup", MiAuth.batteryCommand()),
+        ]
+        for (i, step) in steps.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 6) { [weak self] in
+                guard let self, self.authed else { return }
+                self.note("→ diag: \(step.0)")
+                self.sendCommand(step.1, encrypted: true)
+                if i == steps.count - 1 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+                        self?.diagRunning = false
+                        self?.note("=== Diagnostik selesai. Kirim log ini ke Kijang. ===")
+                    }
+                }
+            }
+        }
+    }
+
     /// Tombol 5: buka aplikasi jam dan kirim data peta+belokan contoh (JSON vektor).
     func sendMapToWatch() {
         guard authed else { note("Belum auth. Sambungkan dulu (tombol 2)."); return }
@@ -265,7 +303,14 @@ final class WatchLink: NSObject, ObservableObject {
 
     // MARK: - Framing
 
+    static func hex(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined(separator: " ")
+    }
+
     private func sendCommand(_ protobuf: Data, encrypted: Bool) {
+        if let cmd = PBMessage(protobuf), cmd.varints[1] == 20 {
+            note("→ hex type20 plaintext: \(Self.hex(protobuf))")
+        }
         var body = protobuf
         if encrypted, let keys { body = MiCrypto.ctr(key: keys.encryptionKey, protobuf) }
         let payload = Data([0x01, encrypted ? 0x02 : 0x01]) + body
@@ -343,7 +388,13 @@ final class WatchLink: NSObject, ObservableObject {
             guard let keys else { return }
             body = MiCrypto.ctr(key: keys.decryptionKey, body)
         }
-        guard channel == 1, let command = PBMessage(body) else { return }
+        guard channel == 1, let command = PBMessage(body) else {
+            note("← paket kanal \(channel) opcode \(opcode) tidak terparse: \(Self.hex(body))")
+            return
+        }
+        if command.varints[1] == 20 || diagRunning {
+            note("← hex type\(command.varints[1] ?? 0)/\(command.varints[2] ?? 0): \(Self.hex(body))")
+        }
         handle(command)
     }
 
@@ -370,7 +421,8 @@ final class WatchLink: NSObject, ObservableObject {
             guard let result = MiAuth.confirmCommand(
                 authKey: candidateKeys[keyIndex], phoneNonce: phoneNonce,
                 watchNonce: watchNonce, watchHmac: watchHmac,
-                deviceName: UIDevice.current.name) else {
+                deviceName: UIDevice.current.name,
+                variant: companionVariant) else {
                 keyIndex += 1
                 if keyIndex < candidateKeys.count {
                     note("Kandidat key \(keyIndex) tidak cocok, coba kandidat berikutnya…")
@@ -384,7 +436,7 @@ final class WatchLink: NSObject, ObservableObject {
             }
             keys = result.keys
             status = "Auth langkah 2/2…"
-            note("HMAC jam cocok. → auth 2/2 (device_type iOS)")
+            note("HMAC jam cocok. → auth 2/2 (varian \(companionVariant.rawValue))")
             sendCommand(result.command, encrypted: false)
 
         case (MiAuth.commandTypeAuth, MiAuth.subtypeAuth):

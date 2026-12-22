@@ -126,6 +126,12 @@ struct PBWriter {
         withUnsafeBytes(of: value.bitPattern.littleEndian) { data.append(contentsOf: $0) }
     }
 
+    /// float: wire type 5, 4 bytes little-endian.
+    mutating func float(_ field: Int, _ value: Float) {
+        key(field, wire: 5)
+        withUnsafeBytes(of: value.bitPattern.littleEndian) { data.append(contentsOf: $0) }
+    }
+
     mutating func bool(_ field: Int, _ value: Bool) {
         varint(field, value ? 1 : 0)
     }
@@ -342,8 +348,17 @@ enum MiAuth {
 
     /// Step 3: derives the session keys, checks the watch's HMAC (nil means the auth key is
     /// wrong) and builds Command{type 1, subtype 27, auth.appConfirm{...}}.
+    /// Varian identitas companion untuk diagnostik kanal rpk (0.3.2):
+    /// jam mungkin membuka layanan berbeda tergantung device_type.
+    enum CompanionVariant: String, CaseIterable {
+        case ios = "iOS (AstroBox BLE)"
+        case androidAstro = "Android (AstroBox force)"
+        case androidGadgetbridge = "Android (Gadgetbridge penuh)"
+    }
+
     static func confirmCommand(authKey: Data, phoneNonce: Data, watchNonce: Data, watchHmac: Data,
-                               deviceName: String) -> (command: Data, keys: SessionKeys)? {
+                               deviceName: String,
+                               variant: CompanionVariant = .ios) -> (command: Data, keys: SessionKeys)? {
         let okm = [UInt8](MiCrypto.sessionKeyMaterial(authKey: authKey, phoneNonce: phoneNonce, watchNonce: watchNonce))
         let keys = SessionKeys(decryptionKey: Data(okm[0..<16]),
                                encryptionKey: Data(okm[16..<32]),
@@ -354,12 +369,28 @@ enum MiAuth {
             return nil
         }
 
-        // CompanionDevice as AstroBox sends it over BLE on iOS: device_type IOS (1, always
-        // serialized), device_name, app_capability 0xFFFFFFFF.
         var companion = PBWriter()
-        companion.varint(1, 1)
-        companion.string(3, deviceName)
-        companion.varint(4, 0xFFFF_FFFF)
+        switch variant {
+        case .ios:
+            // CompanionDevice as AstroBox sends it over BLE on iOS: device_type IOS (1,
+            // always serialized), device_name, app_capability 0xFFFFFFFF.
+            companion.varint(1, 1)
+            companion.string(3, deviceName)
+            companion.varint(4, 0xFFFF_FFFF)
+        case .androidAstro:
+            // AstroBox force_android: device_type ANDROID (0, serialized), name, capability.
+            companion.varint(1, 0)
+            companion.string(3, deviceName)
+            companion.varint(4, 0xFFFF_FFFF)
+        case .androidGadgetbridge:
+            // Gadgetbridge AuthDeviceInfo persis: unknown1=0, phoneApiLevel (float),
+            // phoneName, unknown3=224, region 2 huruf.
+            companion.varint(1, 0)
+            companion.float(2, 34)
+            companion.string(3, deviceName)
+            companion.varint(4, 224)
+            companion.string(5, "ID")
+        }
 
         let ccmNonce = keys.encryptionNonce + Data(count: 8)
         var confirm = PBWriter()
@@ -567,6 +598,24 @@ extension MiAuth {
         command.varint(1, 20)
         command.varint(2, 0)
         return command.data
+    }
+
+    /// Command{type, subtype} polos untuk query kontrol diagnostik.
+    static func plainCommand(type: UInt64, subtype: UInt64) -> Data {
+        var command = PBWriter()
+        command.varint(1, type)
+        command.varint(2, subtype)
+        return command.data
+    }
+
+    /// Varian 20/0 dengan field rpk(22) kosong ikut terkirim.
+    static func rpkListCommandEmptyField() -> Data {
+        rpkCommand(subtype: 0) { _ in }
+    }
+
+    /// Varian 20/0 dengan rpk.rpkList(1) kosong ikut terkirim.
+    static func rpkListCommandEmptyList() -> Data {
+        rpkCommand(subtype: 0) { rpk in rpk.message(1, PBWriter()) }
     }
 
     /// Command{20, 1, rpk.rpkInfo(2){id 1, unknown2=versionCode 2, size 3}}.

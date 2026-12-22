@@ -17,7 +17,7 @@ struct ContentView: View {
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 } header: {
-                    Text("Tahap 2 — Peta Full-Screen di Jam")
+                    Text("Tahap 2 — Diagnostik Kanal Aplikasi Jam 0.3.2")
                 }
 
                 Section {
@@ -32,6 +32,13 @@ struct ContentView: View {
                         .disabled(!link.authed)
                     Button("6. Cek daftar aplikasi jam (diagnostik)") { link.listWatchApps() }
                         .disabled(!link.authed)
+                    Button("7. Diagnostik kanal rpk lengkap (kontrol + varian 20/0)") { link.runRpkDiagnostics() }
+                        .disabled(!link.authed)
+                    Picker("Varian auth (ganti lalu sambung ulang tombol 2)", selection: $link.companionVariant) {
+                        ForEach(MiAuth.CompanionVariant.allCases, id: \.self) { v in
+                            Text(v.rawValue).tag(v)
+                        }
+                    }
                     Button("Cek baterai jam") { link.requestBattery() }
                         .disabled(!link.authed)
                     if link.authed {
