@@ -1,0 +1,34 @@
+name: S3Probe
+options:
+  bundleIdPrefix: id.rizky
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  S3Probe:
+    type: application
+    platform: iOS
+    sources:
+      - path: S3Probe
+    info:
+      path: S3Probe/Info.plist
+      properties:
+        CFBundleDisplayName: S3 Probe
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSBluetoothAlwaysUsageDescription: S3 Probe memeriksa layanan Bluetooth Xiaomi Watch S3 milikmu untuk melihat apakah kanal BLE FE95 tersedia. Tidak ada data yang dikirim ke mana pun.
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIRequiredDeviceCapabilities: [bluetooth-le]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: id.rizky.s3probe
+        PRODUCT_NAME: S3Probe
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
