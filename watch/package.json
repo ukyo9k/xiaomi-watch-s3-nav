@@ -1,0 +1,1 @@
+{"description":"S3 Navi watch app: full-screen vector map + turn arrow, fed by iPhone over interconnect","devDependencies":{"@aiot-toolkit/jsc":"^1.0.3","aiot-toolkit":"^2.0.5"},"engines":{"node":">=8.10"},"name":"s3navi-watch","scripts":{"build":"aiot build","release":"aiot release"},"version":"1.0.0"}

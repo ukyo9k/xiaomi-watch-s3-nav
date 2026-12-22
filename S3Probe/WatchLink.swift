@@ -27,6 +27,8 @@ final class WatchLink: NSObject, ObservableObject {
     private var keyIndex = 0
     private var notifID: UInt32 = 1
     private var timeoutWork: DispatchWorkItem?
+    private var iconPackage: String?
+    private var pendingIcon: Data?
 
     private static let serviceUUID = CBUUID(string: "FE95")
     private static let rxUUID = CBUUID(string: "005E")
@@ -130,6 +132,63 @@ final class WatchLink: NSObject, ObservableObject {
         note("Notifikasi belokan contoh dikirim ke jam. Cek layar jam.")
     }
 
+    // MARK: - Tahap 2: aplikasi jam full-screen (.rpk) + peta vektor
+
+    private var rpkSha: Data?
+    private var pendingUpload: (type: UInt8, bytes: Data)?
+    private var pendingMapPayload: Data?
+
+    /// Tombol 4: pasang aplikasi jam S3 Navi (.rpk tertanam) ke Watch S3.
+    func installWatchApp() {
+        guard authed else { note("Belum auth. Sambungkan dulu (tombol 2)."); return }
+        let rpk = WatchApp.rpk
+        guard !rpk.isEmpty else { note("File .rpk tertanam kosong — build rusak."); return }
+        note("Minta pasang aplikasi jam \(WatchApp.packageID) (\(rpk.count) byte)…")
+        sendCommand(MiAuth.rpkInstallCommand(id: WatchApp.packageID,
+                                             versionCode: WatchApp.versionCode,
+                                             size: rpk.count), encrypted: true)
+    }
+
+    /// Tombol 5: buka aplikasi jam dan kirim data peta+belokan contoh (JSON vektor).
+    func sendMapToWatch() {
+        guard authed else { note("Belum auth. Sambungkan dulu (tombol 2)."); return }
+        let payload: [String: Any] = [
+            "arrow": "left", "dist": "200 m", "road": "Jl. Malioboro",
+            "route": [[0.5, 0.95], [0.5, 0.62], [0.5, 0.45], [0.28, 0.45], [0.16, 0.45]],
+            "roads": [[[0.05, 0.45], [0.95, 0.45]], [[0.5, 0.05], [0.5, 0.98]],
+                      [[0.16, 0.1], [0.16, 0.9]], [[0.82, 0.12], [0.82, 0.88]],
+                      [[0.05, 0.72], [0.95, 0.72]], [[0.05, 0.2], [0.95, 0.2]]],
+            "pos": [0.5, 0.62], "heading": 0, "vibrate": true,
+        ]
+        pendingMapPayload = try? JSONSerialization.data(withJSONObject: payload)
+        note("Minta daftar aplikasi jam (buat sha) lalu buka S3 Navi…")
+        sendCommand(MiAuth.rpkListCommand(), encrypted: true)
+    }
+
+    private func launchAndSendMap() {
+        guard let payload = pendingMapPayload else { return }
+        note("Membuka aplikasi jam \(WatchApp.packageID)…")
+        sendCommand(MiAuth.rpkLaunchCommand(id: WatchApp.packageID, sha: rpkSha), encrypted: true)
+        // Beri jam waktu membuka aplikasi, lalu kirim pesan + tutup sesi.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, self.authed else { return }
+            self.sendCommand(MiAuth.rpkMessageCommand(id: WatchApp.packageID, sha: self.rpkSha,
+                                                      payload: payload), encrypted: true)
+            self.note("Data peta+belokan dikirim ke aplikasi jam (\(payload.count) byte JSON). Cek layar jam full-screen.")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.authed else { return }
+                self.sendCommand(MiAuth.rpkSessionEndCommand(id: WatchApp.packageID, sha: self.rpkSha),
+                                 encrypted: true)
+            }
+        }
+    }
+
+    private func startUpload(type: UInt8, bytes: Data) {
+        pendingUpload = (type, bytes)
+        sendCommand(MiAuth.dataUploadRequestCommand(type: UInt64(type), bytes: bytes), encrypted: true)
+        note("Minta upload type \(type), \(bytes.count) byte…")
+    }
+
     func requestBattery() {
         guard authed else { note("Belum auth."); return }
         sendCommand(MiAuth.batteryCommand(), encrypted: true)
@@ -142,6 +201,15 @@ final class WatchLink: NSObject, ObservableObject {
         var body = protobuf
         if encrypted, let keys { body = MiCrypto.ctr(key: keys.encryptionKey, protobuf) }
         let payload = Data([0x01, encrypted ? 0x02 : 0x01]) + body
+        let frame = MiFrame.encode(kind: MiFrame.kindData, seq: seq, payload: payload)
+        sentFrames[seq] = frame
+        seq &+= 1
+        send(frame)
+    }
+
+    /// Kanal data (2), plaintext: potongan upload file.
+    private func sendDataChunk(_ chunk: Data) {
+        let payload = Data([0x02, 0x01]) + chunk
         let frame = MiFrame.encode(kind: MiFrame.kindData, seq: seq, payload: payload)
         sentFrames[seq] = frame
         seq &+= 1
@@ -244,6 +312,7 @@ final class WatchLink: NSObject, ObservableObject {
             timeoutWork?.cancel()
             status = "Tersambung + auth OK"
             note("Auth BERHASIL. Kanal terenkripsi AES-128-CTR jalan.")
+            sendCommand(MiAuth.screenOnNotificationsCommand(true), encrypted: true)
             requestBattery()
 
         case (2, 1):
@@ -252,8 +321,78 @@ final class WatchLink: NSObject, ObservableObject {
                 note("Baterai jam: \(level)%\(MiAuth.batteryCharging(command) == true ? " (mengisi)" : "")")
             }
 
+        case (7, 16):
+            // Jam menanyakan ikon aplikasi notifikasi; jawab supaya ikon panah terupload.
+            let pkg = command.message(9)?.message(16)?.blobs[1]
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "id.rizky.s3probe"
+            iconPackage = pkg
+            note("← jam tanya ikon notifikasi untuk \(pkg) (7/16), menjawab…")
+            sendCommand(MiAuth.iconReplyCommand(package: pkg), encrypted: true)
+
+        case (7, 15):
+            let req = command.message(9)?.message(15)
+            let status = req?.varints[1] ?? 0
+            let pixelFormat = Int(req?.varints[2] ?? 0)
+            let size = Int(req?.varints[3] ?? 48)
+            note("← jam minta ikon: status \(status), pixelFormat \(pixelFormat), ukuran \(size) (7/15)")
+            if status == 0, let icon = MiAuth.arrowIconBitmap(size: size, pixelFormat: pixelFormat) {
+                startUpload(type: 50, bytes: icon)
+            }
+
         case (7, _):
             note("← balasan notifikasi dari jam (7/\(subtype))")
+
+        case (20, 0):
+            let apps = command.message(22)?.message(1)?.blobList[1] ?? []
+            var names: [String] = []
+            for raw in apps {
+                guard let info = PBMessage(raw),
+                      let id = info.blobs[1].flatMap({ String(data: $0, encoding: .utf8) }) else { continue }
+                names.append(id)
+                if id == WatchApp.packageID { rpkSha = info.blobs[2] }
+            }
+            note("← daftar aplikasi jam (\(names.count)): \(names.joined(separator: ", "))")
+            if pendingMapPayload != nil {
+                if rpkSha == nil {
+                    note("S3 Navi belum terpasang di jam. Tekan tombol 4 dulu buat memasangnya.")
+                    pendingMapPayload = nil
+                } else {
+                    launchAndSendMap()
+                }
+            }
+
+        case (20, 1):
+            let status = command.message(22)?.message(3)?.varints[1] ?? 99
+            if status == 0 {
+                note("← jam menerima pemasangan aplikasi (20/1 status 0), mengupload .rpk…")
+                startUpload(type: 64, bytes: WatchApp.rpk)
+            } else {
+                note("← pemasangan aplikasi DITOLAK jam, status \(status) (20/1).")
+            }
+
+        case (20, 2):
+            note("← aplikasi jam selesai dipasang (20/2). Tekan tombol 5 buat membuka peta full-screen.")
+            sendCommand(MiAuth.rpkListCommand(), encrypted: true)
+
+        case (20, 6):
+            note("← aplikasi jam terbuka (20/6).")
+
+        case (20, _):
+            note("← balasan aplikasi jam (20/\(subtype))")
+
+        case (22, 0):
+            let ack = command.message(24)?.message(2)
+            let unknown2 = ack?.varints[2] ?? 0
+            let resume = ack?.varints[4] ?? 0
+            let chunkSize = Int(ack?.varints[5] ?? 2048)
+            note("← ack upload: unknown2 \(unknown2), resume \(resume), chunkSize \(chunkSize) (22/0)")
+            if let upload = pendingUpload {
+                let chunks = MiAuth.dataUploadChunks(type: upload.type, bytes: upload.bytes,
+                                                     chunkSize: chunkSize)
+                for chunk in chunks { sendDataChunk(chunk) }
+                note("Upload terkirim \(chunks.count) potongan. Menunggu jam selesai…")
+                pendingUpload = nil
+            }
 
         default:
             note("← perintah \(type)/\(subtype) dari jam")

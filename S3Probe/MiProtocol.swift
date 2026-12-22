@@ -156,6 +156,7 @@ struct PBWriter {
 struct PBMessage {
     private(set) var varints: [Int: UInt64] = [:]
     private(set) var blobs: [Int: Data] = [:]
+    private(set) var blobList: [Int: [Data]] = [:]
     private(set) var fieldNumbers: [Int] = []
 
     init?(_ data: Data) {
@@ -186,6 +187,7 @@ struct PBMessage {
             case 2:
                 guard let n = readVarint(), n <= UInt64(b.count - i) else { return nil }
                 blobs[field] = Data(b[i..<(i + Int(n))])
+                blobList[field, default: []].append(blobs[field]!)
                 i += Int(n)
             case 5:
                 guard b.count - i >= 4 else { return nil }
@@ -394,21 +396,32 @@ enum MiAuth {
 }
 
 extension MiAuth {
-    /// Command{7, 0}: a notification shown on the band.
-    /// notification(9).notification2(3).notification3(1){package 1, appName 2, title 3,
-    /// unknown4 4 (""), body 5, timestamp 6 "yyyyMMdd'T'HHmmss" (local), id 7}
-    static func notificationCommand(id: UInt32, appName: String, title: String, body: String, date: Date = Date()) -> Data {
+    /// Command{7, 0}: a notification shown on the band, field-for-field as Gadgetbridge
+    /// sends it (XiaomiNotificationService.onNotification): package, appName (never empty,
+    /// "notification is not shown otherwise"), title, unknown4 "", body, timestamp
+    /// "yyyyMMdd'T'HHmmss" (local), id, key "0|<package>|<id>|null|<uid>", openOnPhone.
+    /// 0.2.0 omitted key/openOnPhone and the S3 acked (7/16 icon query) but showed nothing.
+    static func notificationCommand(id: UInt32, package: String = "id.rizky.s3probe",
+                                    appName: String, title: String, body: String,
+                                    isCall: Bool = false, date: Date = Date()) -> Data {
         let format = DateFormatter()
         format.locale = Locale(identifier: "en_US_POSIX")
         format.dateFormat = "yyyyMMdd'T'HHmmss"
         var n3 = PBWriter()
-        n3.string(1, "id.rizky.s3probe")
-        n3.string(2, appName)
+        n3.string(1, package)
+        n3.string(2, appName.isEmpty ? "UNKNOWN" : appName)
         n3.string(3, title)
         n3.string(4, "")
         n3.string(5, body)
         n3.string(6, format.string(from: date))
         n3.varint(7, UInt64(id))
+        if isCall {
+            n3.bool(8, true)   // isCall
+            n3.bool(11, false) // repliesAllowed
+        } else {
+            n3.string(12, "0|\(package)|\(id)|null|\(Int(date.timeIntervalSince1970))")
+            n3.bool(13, true)  // openOnPhone, needs key
+        }
         var n2 = PBWriter()
         n2.message(1, n3)
         var notification = PBWriter()
@@ -418,6 +431,184 @@ extension MiAuth {
         command.varint(2, 0)
         command.message(9, notification)
         return command.data
+    }
+
+    /// Command{7, 7, notification(9).screenOnOnNotifications(7)}: wake the screen when a
+    /// notification arrives (Gadgetbridge initialize + setScreenOnOnNotifications).
+    static func screenOnNotificationsCommand(_ on: Bool) -> Data {
+        var notification = PBWriter()
+        notification.bool(7, on)
+        var command = PBWriter()
+        command.varint(1, 7)
+        command.varint(2, 7)
+        command.message(9, notification)
+        return command.data
+    }
+
+    /// Command{7, 15, notification(9).notificationIconReply(14){package 1}}: answer to the
+    /// watch's icon query (7/16). The watch then asks for the icon itself (7/15 request).
+    static func iconReplyCommand(package: String) -> Data {
+        var iconPackage = PBWriter()
+        iconPackage.string(1, package)
+        var notification = PBWriter()
+        notification.message(14, iconPackage)
+        var command = PBWriter()
+        command.varint(1, 7)
+        command.varint(2, 15)
+        command.message(9, notification)
+        return command.data
+    }
+
+    /// Command{22, 0, dataUpload(24).dataUploadRequest(1){type 1, md5sum 2, size 3}}.
+    /// Type 50 = notification icon.
+    static func dataUploadRequestCommand(type: UInt64, bytes: Data) -> Data {
+        var request = PBWriter()
+        request.varint(1, type)
+        request.bytes(2, Data(Insecure.MD5.hash(data: bytes)))
+        request.varint(3, UInt64(bytes.count))
+        var upload = PBWriter()
+        upload.message(1, request)
+        var command = PBWriter()
+        command.varint(1, 22)
+        command.varint(2, 0)
+        command.message(24, upload)
+        return command.data
+    }
+
+    /// Upload payload: 0x00 | type | md5(16) | size(u32 LE) | bytes | crc32(u32 LE),
+    /// split into chunks of chunkSize-4, each prefixed totalParts(u16 LE)|part(u16 LE).
+    static func dataUploadChunks(type: UInt8, bytes: Data, chunkSize: Int) -> [Data] {
+        var payload = Data([0x00, type])
+        payload.append(Data(Insecure.MD5.hash(data: bytes)))
+        let size = UInt32(bytes.count)
+        payload.append(contentsOf: [UInt8(size & 0xFF), UInt8((size >> 8) & 0xFF),
+                                    UInt8((size >> 16) & 0xFF), UInt8((size >> 24) & 0xFF)])
+        payload.append(bytes)
+        let crc = crc32(payload)
+        payload.append(contentsOf: [UInt8(crc & 0xFF), UInt8((crc >> 8) & 0xFF),
+                                    UInt8((crc >> 16) & 0xFF), UInt8((crc >> 24) & 0xFF)])
+        let partSize = max(64, chunkSize - 4)
+        let totalParts = (payload.count + partSize - 1) / partSize
+        return (0..<totalParts).map { i in
+            var chunk = Data()
+            let total = UInt16(totalParts), part = UInt16(i + 1)
+            chunk.append(contentsOf: [UInt8(total & 0xFF), UInt8(total >> 8),
+                                      UInt8(part & 0xFF), UInt8(part >> 8)])
+            chunk.append(payload.subdata(in: (i * partSize)..<min((i + 1) * partSize, payload.count)))
+            return chunk
+        }
+    }
+
+    static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 { crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB8_8320 : crc >> 1 }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    /// Simple left-arrow icon bitmap in the pixel format the watch asked for
+    /// (XiaomiBitmapUtils: 0 RGB565 LE, 1 RGB565 BE, 2 XRGB8888 LE, 3 ARGB8888 LE,
+    /// 7 ARGB8565 LE, 8 ABGR8565 LE). Green arrow on dark background.
+    static func arrowIconBitmap(size: Int, pixelFormat: Int) -> Data? {
+        let n = max(8, min(size, 128))
+        func isArrow(_ x: Int, _ y: Int) -> Bool {
+            let fx = Double(x) / Double(n - 1), fy = Double(y) / Double(n - 1)
+            let shaft = fy > 0.42 && fy < 0.58 && fx > 0.25 && fx < 0.9
+            let head = fx < 0.45 && abs(fy - 0.5) < (fx - 0.08) * 0.9 && fx > 0.08
+            return shaft || head
+        }
+        var out = Data()
+        for y in 0..<n {
+            for x in 0..<n {
+                let (r, g, b): (UInt8, UInt8, UInt8) = isArrow(x, y) ? (0x2E, 0xCC, 0x71) : (0x10, 0x10, 0x18)
+                let rgb565 = UInt16(r >> 3) << 11 | UInt16(g >> 2) << 5 | UInt16(b >> 3)
+                switch pixelFormat {
+                case 0: out.append(contentsOf: [UInt8(rgb565 & 0xFF), UInt8(rgb565 >> 8)])
+                case 1: out.append(contentsOf: [UInt8(rgb565 >> 8), UInt8(rgb565 & 0xFF)])
+                case 2, 3: out.append(contentsOf: [b, g, r, 0xFF])
+                case 7: out.append(contentsOf: [0xFF, UInt8(rgb565 & 0xFF), UInt8(rgb565 >> 8)])
+                case 8:
+                    let bgr565 = UInt16(b >> 3) << 11 | UInt16(g >> 2) << 5 | UInt16(r >> 3)
+                    out.append(contentsOf: [0xFF, UInt8(bgr565 & 0xFF), UInt8(bgr565 >> 8)])
+                default: return nil
+                }
+            }
+        }
+        return out
+    }
+
+    // MARK: - Rpk (watch app) — Command type 20, rpk field 22 in Command.
+    // Gadgetbridge XiaomiRpkService: list 20/0, install 20/1, installed 20/2,
+    // launch 20/4, launched 20/6 (rpkDel = app), session end 20/7, message 20/8.
+    // Install upload uses data-upload type 64 (TYPE_RPK).
+
+    private static func rpkRef(id: String, sha: Data?) -> PBWriter {
+        var ref = PBWriter()
+        ref.string(1, id)
+        if let sha { ref.bytes(2, sha) }
+        return ref
+    }
+
+    private static func rpkCommand(subtype: UInt64, _ fill: (inout PBWriter) -> Void) -> Data {
+        var rpk = PBWriter()
+        fill(&rpk)
+        var command = PBWriter()
+        command.varint(1, 20)
+        command.varint(2, subtype)
+        command.message(22, rpk)
+        return command.data
+    }
+
+    /// Command{20, 0}: list installed rpks (reply carries id + sha per app).
+    static func rpkListCommand() -> Data {
+        var command = PBWriter()
+        command.varint(1, 20)
+        command.varint(2, 0)
+        return command.data
+    }
+
+    /// Command{20, 1, rpk.rpkInfo(2){id 1, unknown2=versionCode 2, size 3}}.
+    /// Watch answers 20/1 rpkInstallStart.cmd, 0 = accepted, then upload type 64.
+    static func rpkInstallCommand(id: String, versionCode: UInt64, size: Int) -> Data {
+        rpkCommand(subtype: 1) { rpk in
+            var info = PBWriter()
+            info.string(1, id)
+            info.varint(2, versionCode)
+            info.varint(3, UInt64(size))
+            rpk.message(2, info)
+        }
+    }
+
+    /// Command{20, 4, rpk.rpkLaunch(6){app 1, wearPackage 2}}.
+    static func rpkLaunchCommand(id: String, sha: Data?) -> Data {
+        rpkCommand(subtype: 4) { rpk in
+            var launch = PBWriter()
+            launch.message(1, rpkRef(id: id, sha: sha))
+            launch.string(2, id)
+            rpk.message(6, launch)
+        }
+    }
+
+    /// Command{20, 8, rpk.rpkMessage(9){app 1, payload 2}} — UTF-8 JSON for the watch app.
+    static func rpkMessageCommand(id: String, sha: Data?, payload: Data) -> Data {
+        rpkCommand(subtype: 8) { rpk in
+            var message = PBWriter()
+            message.message(1, rpkRef(id: id, sha: sha))
+            message.bytes(2, payload)
+            rpk.message(9, message)
+        }
+    }
+
+    /// Command{20, 7, rpk.rpkSessionEnd(8){app 1, unknown2=1}}.
+    static func rpkSessionEndCommand(id: String, sha: Data?) -> Data {
+        rpkCommand(subtype: 7) { rpk in
+            var end = PBWriter()
+            end.message(1, rpkRef(id: id, sha: sha))
+            end.varint(2, 1)
+            rpk.message(8, end)
+        }
     }
 
     /// Command{2, 18, system(4).findDevice(5)}: 0 starts vibrating, 1 stops.

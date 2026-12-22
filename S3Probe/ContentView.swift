@@ -17,7 +17,7 @@ struct ContentView: View {
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 } header: {
-                    Text("Tahap 1 — Auth + Notifikasi Belokan")
+                    Text("Tahap 2 — Peta Full-Screen di Jam")
                 }
 
                 Section {
@@ -25,6 +25,10 @@ struct ContentView: View {
                     Button("2. Sambung + Auth ke Watch S3") { link.connectAndAuth() }
                         .disabled(!link.keyReady)
                     Button("3. Kirim notifikasi belokan contoh") { link.sendTurnNotification() }
+                        .disabled(!link.authed)
+                    Button("4. Pasang aplikasi jam S3 Navi (peta full-screen)") { link.installWatchApp() }
+                        .disabled(!link.authed)
+                    Button("5. Buka peta full-screen + data belokan contoh") { link.sendMapToWatch() }
                         .disabled(!link.authed)
                     Button("Cek baterai jam") { link.requestBattery() }
                         .disabled(!link.authed)
@@ -49,7 +53,7 @@ struct ContentView: View {
                     Text("Log")
                 }
             }
-            .navigationTitle("S3 Navi Tahap 1")
+            .navigationTitle("S3 Navi Tahap 2")
             .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
                 switch result {
                 case .success(let url):
