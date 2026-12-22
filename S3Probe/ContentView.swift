@@ -30,6 +30,8 @@ struct ContentView: View {
                         .disabled(!link.authed)
                     Button("5. Buka peta full-screen + data belokan contoh") { link.sendMapToWatch() }
                         .disabled(!link.authed)
+                    Button("6. Cek daftar aplikasi jam (diagnostik)") { link.listWatchApps() }
+                        .disabled(!link.authed)
                     Button("Cek baterai jam") { link.requestBattery() }
                         .disabled(!link.authed)
                     if link.authed {

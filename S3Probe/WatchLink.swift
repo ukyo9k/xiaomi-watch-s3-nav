@@ -116,6 +116,8 @@ final class WatchLink: NSObject, ObservableObject {
         if let p = peripheral { central.cancelPeripheralConnection(p) }
         peripheral = nil; rx = nil; tx = nil
         keys = nil; authed = false; battery = nil
+        uploadActive = false; installQueued = false; installAwaitingList = false
+        installTimeoutWork?.cancel()
         buffer = []; writeQueue = []; sentFrames = [:]; seq = 0; phoneNonce = Data()
         status = "Belum tersambung"
         if !silent { note("Sambungan diputus, kanal dikembalikan ke Mi Fitness.") }
@@ -137,16 +139,81 @@ final class WatchLink: NSObject, ObservableObject {
     private var rpkSha: Data?
     private var pendingUpload: (type: UInt8, bytes: Data)?
     private var pendingMapPayload: Data?
+    // Serialisasi operasi: jam mengabaikan perintah install selagi upload data
+    // lain (mis. ikon notifikasi 65 KB) masih berjalan — Gadgetbridge pun
+    // menolak upload kedua selagi satu upload aktif.
+    private var uploadActive = false
+    private var installQueued = false
+    private var installAwaitingList = false
+    private var installAttempt = 0
+    private var installTimeoutWork: DispatchWorkItem?
 
     /// Tombol 4: pasang aplikasi jam S3 Navi (.rpk tertanam) ke Watch S3.
+    /// Urutan: tunggu upload lain selesai → minta daftar aplikasi 20/0 dulu
+    /// (membangunkan layanan rpk + bukti kanal 20 hidup) → install 20/1 →
+    /// tunggu balasan status 0 → upload type 64. Timeout 15 dtk: retry sekali
+    /// dengan versionCode besar (konstanta yang dipakai AstroBox).
     func installWatchApp() {
         guard authed else { note("Belum auth. Sambungkan dulu (tombol 2)."); return }
         let rpk = WatchApp.rpk
         guard !rpk.isEmpty else { note("File .rpk tertanam kosong — build rusak."); return }
-        note("Minta pasang aplikasi jam \(WatchApp.packageID) (\(rpk.count) byte)…")
+        installAttempt = 0
+        if uploadActive || !writeQueue.isEmpty {
+            installQueued = true
+            note("Upload lain masih jalan — pemasangan aplikasi jam diantre, jalan otomatis sesudahnya.")
+            return
+        }
+        beginInstall()
+    }
+
+    private func beginInstall() {
+        installQueued = false
+        installAwaitingList = true
+        note("Minta daftar aplikasi jam dulu (20/0) sebelum pasang…")
+        sendCommand(MiAuth.rpkListCommand(), encrypted: true)
+        // Kalau daftar tidak dibalas, tetap coba install langsung.
+        armInstallTimeout(8) { [weak self] in
+            guard let self, self.installAwaitingList else { return }
+            self.installAwaitingList = false
+            self.note("Daftar aplikasi tidak dibalas 8 dtk — lanjut minta pasang langsung.")
+            self.sendInstallCommand()
+        }
+    }
+
+    private func sendInstallCommand() {
+        let rpk = WatchApp.rpk
+        let version: UInt64 = installAttempt == 0 ? WatchApp.versionCode : 114514
+        note("Minta pasang aplikasi jam \(WatchApp.packageID) (\(rpk.count) byte, versionCode \(version), percobaan \(installAttempt + 1))…")
         sendCommand(MiAuth.rpkInstallCommand(id: WatchApp.packageID,
-                                             versionCode: WatchApp.versionCode,
+                                             versionCode: version,
                                              size: rpk.count), encrypted: true)
+        armInstallTimeout(15) { [weak self] in
+            guard let self, self.authed else { return }
+            if self.installAttempt == 0 {
+                self.installAttempt = 1
+                self.note("Timeout 15 dtk: jam tidak membalas minta pasang (20/1). Coba varian versionCode besar…")
+                self.sendInstallCommand()
+            } else {
+                self.note("Timeout lagi: jam tetap tidak membalas 20/1. Tutup Mi Fitness, putuskan sambungan, sambung ulang (tombol 2), lalu tombol 4 lagi. Kirim log ini ke Kijang.")
+            }
+        }
+    }
+
+    private func armInstallTimeout(_ seconds: TimeInterval, _ action: @escaping () -> Void) {
+        installTimeoutWork?.cancel()
+        let work = DispatchWorkItem(block: action)
+        installTimeoutWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    /// Tombol 6: diagnostik daftar aplikasi jam saja.
+    func listWatchApps() {
+        guard authed else { note("Belum auth. Sambungkan dulu (tombol 2)."); return }
+        note("Minta daftar aplikasi jam (20/0)…")
+        sendCommand(MiAuth.rpkListCommand(), encrypted: true)
+        armInstallTimeout(8) { [weak self] in
+            self?.note("Timeout 8 dtk: daftar aplikasi (20/0) tidak dibalas jam.")
+        }
     }
 
     /// Tombol 5: buka aplikasi jam dan kirim data peta+belokan contoh (JSON vektor).
@@ -184,6 +251,7 @@ final class WatchLink: NSObject, ObservableObject {
     }
 
     private func startUpload(type: UInt8, bytes: Data) {
+        uploadActive = true
         pendingUpload = (type, bytes)
         sendCommand(MiAuth.dataUploadRequestCommand(type: UInt64(type), bytes: bytes), encrypted: true)
         note("Minta upload type \(type), \(bytes.count) byte…")
@@ -231,6 +299,18 @@ final class WatchLink: NSObject, ObservableObject {
         guard let p = peripheral, let tx else { return }
         while !writeQueue.isEmpty, p.canSendWriteWithoutResponse {
             p.writeValue(writeQueue.removeFirst(), for: tx, type: .withoutResponse)
+        }
+        if writeQueue.isEmpty, uploadActive, pendingUpload == nil {
+            // Semua potongan upload sudah terkirim; beri jam jeda memproses,
+            // lalu jalankan pemasangan yang diantre bila ada.
+            uploadActive = false
+            if installQueued {
+                note("Upload selesai terkirim — lanjut pemasangan aplikasi jam yang diantre.")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    guard let self, self.authed, self.installQueued else { return }
+                    self.beginInstall()
+                }
+            }
         }
     }
 
@@ -352,6 +432,11 @@ final class WatchLink: NSObject, ObservableObject {
                 if id == WatchApp.packageID { rpkSha = info.blobs[2] }
             }
             note("← daftar aplikasi jam (\(names.count)): \(names.joined(separator: ", "))")
+            installTimeoutWork?.cancel()
+            if installAwaitingList {
+                installAwaitingList = false
+                sendInstallCommand()
+            }
             if pendingMapPayload != nil {
                 if rpkSha == nil {
                     note("S3 Navi belum terpasang di jam. Tekan tombol 4 dulu buat memasangnya.")
@@ -362,16 +447,19 @@ final class WatchLink: NSObject, ObservableObject {
             }
 
         case (20, 1):
+            installTimeoutWork?.cancel()
             let status = command.message(22)?.message(3)?.varints[1] ?? 99
+            let slice = command.message(22)?.message(3)?.varints[2]
             if status == 0 {
-                note("← jam menerima pemasangan aplikasi (20/1 status 0), mengupload .rpk…")
+                note("← jam menerima pemasangan aplikasi (20/1 status 0\(slice.map { ", slice \($0)" } ?? "")), mengupload .rpk…")
                 startUpload(type: 64, bytes: WatchApp.rpk)
             } else {
                 note("← pemasangan aplikasi DITOLAK jam, status \(status) (20/1).")
             }
 
         case (20, 2):
-            note("← aplikasi jam selesai dipasang (20/2). Tekan tombol 5 buat membuka peta full-screen.")
+            let code = command.message(22)?.message(4)?.varints[1]
+            note("← hasil pemasangan aplikasi jam (20/2\(code.map { ", kode \($0)" } ?? "")). \(code == 0 || code == nil ? "Tekan tombol 5 buat membuka peta full-screen." : "Kode bukan 0 = gagal/verifikasi ditolak.")")
             sendCommand(MiAuth.rpkListCommand(), encrypted: true)
 
         case (20, 6):
